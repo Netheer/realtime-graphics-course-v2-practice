@@ -79,7 +79,7 @@ impl WgpuState {
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                required_features: wgpu::Features::IMMEDIATES | wgpu::Features::FLOAT32_FILTERABLE,
+                required_features: wgpu::Features::IMMEDIATES | wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::DEPTH_CLIP_CONTROL,
                 required_limits: wgpu::Limits {
                     max_immediate_size: 128,
                     ..Default::default()
@@ -108,7 +108,7 @@ impl WgpuState {
             color_space: wgpu::SurfaceColorSpace::Srgb,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
