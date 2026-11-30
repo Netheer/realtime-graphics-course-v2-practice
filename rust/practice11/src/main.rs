@@ -1,6 +1,7 @@
 use std::f32::consts::PI;
 use std::fs;
 use std::mem;
+use std::mem::offset_of;
 use std::path::Path;
 use std::time::Instant;
 
@@ -25,6 +26,19 @@ struct CameraUniforms {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Particle {
     position: [f32; 3],
+    size: f32,
+    rotation: f32,
+    age: f32,
+    lifetime: f32,
+    rng_state: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SimParams {
+    dt: f32,
+    active_count: u32,
+    padding: [u32; 2]
 }
 
 fn load_shader_module(
@@ -118,6 +132,11 @@ struct Practice11 {
     camera_distance: f32,
     camera_rotation: f32,
     camera_azimuth: f32,
+    simulation_buffer: wgpu::Buffer,
+    compute_bind_group_layout: wgpu::BindGroupLayout,
+    compute_bind_group: wgpu::BindGroup,
+    compute_pipeline: wgpu::ComputePipeline,
+    active_count: u32
 }
 
 impl WgpuApp for Practice11 {
@@ -156,6 +175,18 @@ impl WgpuApp for Practice11 {
                             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float {
+                                    filterable: true,
+                                },
+                                view_dimension: wgpu::TextureViewDimension::D1,
+                                multisampled: false,
+                            },
+                            count: None,
+                        }
                     ],
                 });
 
@@ -185,6 +216,61 @@ impl WgpuApp for Practice11 {
             ..Default::default()
         });
 
+        let palette_texture = app.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D1,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let palette_pixels: [u8; 16] = [
+            0,   0,   0,   0,
+            255,   0,   0, 255,
+            255, 255,   0, 255,
+            255, 255, 255, 255,
+        ];
+
+        app.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &palette_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &palette_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: None,
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let palette_texture_view = palette_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: None,
+            format: None,
+            dimension: Some(wgpu::TextureViewDimension::D1),
+            usage: None,
+            aspect: Default::default(),
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: None,
+        });
+
         let bind_group = app.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &bind_group_layout,
@@ -200,6 +286,10 @@ impl WgpuApp for Practice11 {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&particle_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&palette_texture_view),
                 },
             ],
         });
@@ -220,12 +310,32 @@ impl WgpuApp for Practice11 {
                     module: &shader,
                     entry_point: Some("vertexMain"),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: mem::size_of::<Particle>() as wgpu::BufferAddress,
+                        array_stride: size_of::<Particle>() as wgpu::BufferAddress,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &[wgpu::VertexAttribute {
-                            offset: mem::offset_of!(Particle, position) as wgpu::BufferAddress,
+                            offset: offset_of!(Particle, position) as wgpu::BufferAddress,
                             shader_location: 0,
                             format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32,
+                            offset: offset_of!(Particle, size) as wgpu::BufferAddress,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32,
+                            offset: offset_of!(Particle, rotation) as wgpu::BufferAddress,
+                            shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: offset_of!(Particle, age) as wgpu::BufferAddress,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: offset_of!(Particle, lifetime) as wgpu::BufferAddress,
+                            shader_location: 4,
+                            format: wgpu::VertexFormat::Float32,
                         }],
                     })],
                     compilation_options: Default::default(),
@@ -235,7 +345,18 @@ impl WgpuApp for Practice11 {
                     entry_point: Some("fragmentMain"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: app.surface_format(),
-                        blend: None,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: Default::default(),
@@ -247,8 +368,8 @@ impl WgpuApp for Practice11 {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth24Plus,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -257,17 +378,77 @@ impl WgpuApp for Practice11 {
                 cache: None,
             });
 
-        let mut rng = StdRng::seed_from_u64(0);
         let particles = (0..PARTICLE_COUNT)
-            .map(|_| Particle {
-                position: [
-                    rng.random_range(-1.0..1.0) * 2.0,
-                    rng.random_range(-1.0..1.0) * 0.5,
-                    rng.random_range(-1.0..1.0) * 2.0,
-                ],
+            .map(|index| Particle {
+                position: [0.0; 3],
+                size: 0.0,
+                rotation: 0.0,
+                age: -1.0,
+                lifetime: 0.0,
+                rng_state: index + 1,
             })
             .collect::<Vec<_>>();
-        let particle_buffer = load_buffer(&app.device, &particles, wgpu::BufferUsages::VERTEX);
+        let particle_buffer = load_buffer(&app.device, &particles, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE);
+        let simulation_buffer = load_buffer(&app.device, &[SimParams {
+            dt: 0.0,
+            active_count: 0,
+            padding: [0, 0],
+        }], wgpu::BufferUsages::UNIFORM);
+
+        let compute_bind_group_layout = app.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let compute_bind_group = app.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &compute_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: simulation_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: particle_buffer.as_entire_binding(),
+            }],
+        });
+
+        let compute_shader = load_shader_module(&app.device, Path::new(PROJECT_ROOT).join("simulate.wgsl"))
+            .expect("failed to load shader");
+
+        let compute_pipeline_layout = app.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&compute_bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let compute_pipeline = app.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&compute_pipeline_layout),
+            module: &compute_shader,
+            entry_point: Some("computeMain"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         Self {
             depth_buffer: None,
@@ -280,6 +461,11 @@ impl WgpuApp for Practice11 {
             camera_distance: 4.0,
             camera_rotation: 0.0,
             camera_azimuth: PI / 12.0,
+            simulation_buffer,
+            compute_bind_group_layout,
+            compute_bind_group,
+            compute_pipeline,
+            active_count: 0
         }
     }
 
@@ -329,6 +515,19 @@ impl WgpuApp for Practice11 {
             self.camera_distance -= 3.0 * dt;
         }
 
+        let paused = app.keydown.contains(&KeyCode::Space);
+
+        if !paused && self.active_count < PARTICLE_COUNT {
+            self.active_count += 1;
+        }
+
+        let simulation_params = SimParams {
+            dt,
+            active_count: self.active_count,
+            padding: [0, 0],
+        };
+        app.queue.write_buffer(&self.simulation_buffer, 0, bytemuck::bytes_of(&simulation_params));
+
         let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -self.camera_distance))
             * Mat4::from_rotation_x(self.camera_azimuth)
             * Mat4::from_rotation_y(-self.camera_rotation);
@@ -353,6 +552,14 @@ impl WgpuApp for Practice11 {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = app.device.create_command_encoder(&Default::default());
+
+        if !paused {
+            let mut compute_pass = encoder.begin_compute_pass(&Default::default());
+            compute_pass.set_pipeline(&self.compute_pipeline);
+            compute_pass.set_bind_group(0, &self.compute_bind_group, &[]);
+            compute_pass.dispatch_workgroups(self.active_count.div_ceil(64), 1, 1);
+        }
+
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -377,7 +584,7 @@ impl WgpuApp for Practice11 {
             render_pass.set_pipeline(&self.pipeline);
             render_pass.set_bind_group(0, &self.bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.particle_buffer.slice(..));
-            render_pass.draw(0..6, 0..PARTICLE_COUNT);
+            render_pass.draw(0..6, 0..self.active_count);
         }
 
         app.queue.submit(std::iter::once(encoder.finish()));
