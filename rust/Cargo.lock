@@ -1520,6 +1520,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
+ "image",
  "wgpu",
  "wgpu_app",
 ]

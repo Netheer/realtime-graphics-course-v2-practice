@@ -88,6 +88,85 @@ impl WgpuApp for Practice12 {
         let shader = load_shader_module(&app.device, Path::new(PROJECT_ROOT).join("shader.wgsl"))
             .expect("failed to load shader");
 
+        let noise_image = image::open(Path::new(PROJECT_ROOT).join("blue_noise.png")).unwrap().into_rgba8();
+        let noise_texture = app.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: noise_image.width(),
+                height: noise_image.height(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        app.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &noise_texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            &noise_image,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * noise_image.width()),
+                rows_per_image: Some(noise_image.height()),
+            },
+            wgpu::Extent3d {
+                width: noise_image.width(),
+                height: noise_image.height(),
+                depth_or_array_layers: 1,
+            }
+        );
+        let noise_view = noise_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let cloud_data_path = Path::new(PROJECT_ROOT).join("disney_cloud.data");
+        let cloud_data = fs::read(&cloud_data_path).expect("failed to read cloud");
+        let cloud_texture = app.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: CLOUD_TEXTURE_SIZE,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        app.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &cloud_texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            &cloud_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(CLOUD_TEXTURE_SIZE.width),
+                rows_per_image: Some(CLOUD_TEXTURE_SIZE.height),
+            },
+            CLOUD_TEXTURE_SIZE
+        );
+        let cloud_view = cloud_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let cloud_sampler = app.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: None,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: Default::default(),
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 0.0,
+            compare: None,
+            anisotropy_clamp: 1,
+            border_color: None,
+        });
+
         let bind_group_layout =
             app.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -113,6 +192,32 @@ impl WgpuApp for Practice12 {
                             },
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D3,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        }
                     ],
                 });
 
@@ -141,6 +246,18 @@ impl WgpuApp for Practice12 {
                     binding: 1,
                     resource: volume_uniform_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&cloud_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&cloud_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&noise_view),
+                }
             ],
         });
 
@@ -177,7 +294,7 @@ impl WgpuApp for Practice12 {
                         format: app.surface_format(),
                         blend: Some(wgpu::BlendState {
                             color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                src_factor: wgpu::BlendFactor::One,
                                 dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                                 operation: wgpu::BlendOperation::Add,
                             },
@@ -245,8 +362,6 @@ impl WgpuApp for Practice12 {
             CLOUD_TEXTURE_SIZE.depth_or_array_layers as f32,
         ) / 100.0;
         let cloud_bbox_min = -cloud_bbox_max;
-
-        let cloud_data_path = Path::new(PROJECT_ROOT).join("disney_cloud.data");
 
         Self {
             cloud_bbox_min,
