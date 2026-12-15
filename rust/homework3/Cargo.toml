@@ -1,0 +1,13 @@
+[package]
+name = "homework3"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wgpu = { workspace = true }
+wgpu_app = { workspace = true }
+glam = "0.29.3"
+gltf = { workspace = true }
+bytemuck = "1.25.2"
+rand = { workspace = true }
+log = "0.4.34"
